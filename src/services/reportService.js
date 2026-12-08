@@ -271,7 +271,6 @@ async function buildMonthlyReport(batchId, from, to) {
   const page2Rows = diaryEntries.map(e => {
     const att = teacherAtt[e.ddate];
     const diaryHours = Number(e.hours_delivered) || 0;
-    // Hours: from In/Out time, capped at 6.5h (shows actual if less). Falls back to diary hours.
     const attHours = att && att.counted_hours !== null ? att.counted_hours : null;
     return {
       date: e.ddate,
@@ -366,7 +365,168 @@ async function buildMonthlyReport(batchId, from, to) {
   };
 }
 
+let draftTableEnsured = false;
+async function ensureMonthlyReportDraftsTable() {
+  if (draftTableEnsured) return;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS monthly_report_drafts (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      batch_id INT NOT NULL,
+      period_from DATE NOT NULL,
+      period_to DATE NOT NULL,
+      report_json JSON NOT NULL,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_batch_period (batch_id, period_from, period_to)
+    )
+  `);
+  draftTableEnsured = true;
+}
+
+function round1(n) {
+  return Math.round((Number(n) || 0) * 10) / 10;
+}
+
+function recomputeMonthlyReport(raw, fallbackSystem = null) {
+  const base = fallbackSystem || {};
+  const batch = raw.batch || base.batch || {};
+  const settings = raw.settings || base.settings || {};
+  const period = raw.period || base.period || {};
+  const meta = raw.meta || {};
+
+  const p1Rows = Array.isArray(raw.page1?.rows) ? raw.page1.rows.map((r, idx) => {
+    const total_hours = round1(r.total_hours);
+    const prev_hours = round1(r.prev_hours);
+    const this_month_hours = round1(r.this_month_hours);
+    const to_date_hours = r.to_date_hours !== undefined && r.to_date_hours !== null && r.to_date_hours !== ''
+      ? round1(r.to_date_hours)
+      : round1(prev_hours + this_month_hours);
+    const remaining_hours = r.remaining_hours !== undefined && r.remaining_hours !== null && r.remaining_hours !== ''
+      ? Math.max(0, round1(r.remaining_hours))
+      : Math.max(0, round1(total_hours - to_date_hours));
+    return {
+      module_id: r.module_id ?? (idx + 1),
+      code: String(r.code || ''),
+      title: String(r.title || ''),
+      total_hours,
+      prev_hours,
+      this_month_hours,
+      to_date_hours,
+      remaining_hours
+    };
+  }) : [];
+
+  const totalCurriculumHours = round1(p1Rows.reduce((a, r) => a + r.total_hours, 0));
+  const totalPrevHours = round1(p1Rows.reduce((a, r) => a + r.prev_hours, 0));
+  const totalThisMonthHours = round1(p1Rows.reduce((a, r) => a + r.this_month_hours, 0));
+  const totalToDateHours = round1(p1Rows.reduce((a, r) => a + r.to_date_hours, 0));
+  const remainingHours = Math.max(0, round1(totalCurriculumHours - totalToDateHours));
+
+  const p2Rows = Array.isArray(raw.page2?.rows) ? raw.page2.rows.map(r => ({
+    date: String(r.date || ''),
+    course_name: String(r.course_name || meta.course_name || settings.course_title || batch.name || ''),
+    summary: String(r.summary || ''),
+    activities: String(r.activities || ''),
+    time_text: String(r.time_text || ''),
+    time_in: String(r.time_in || ''),
+    time_out: String(r.time_out || ''),
+    hours: round1(r.hours),
+    diary_hours: r.diary_hours !== undefined ? round1(r.diary_hours) : round1(r.hours),
+    has_attendance: Boolean(r.has_attendance),
+    status: r.status || 'confirmed'
+  })) : [];
+
+  const page2TotalHours = round1(p2Rows.reduce((a, r) => a + r.hours, 0));
+  const hoursMatch = Math.abs(totalThisMonthHours - page2TotalHours) < 0.1;
+
+  const prevSalary = raw.salary || base.salary || {};
+  const targetHours = Number(prevSalary.targetHours) || (period.isInitialPartialMonth ? 26 : (Number(settings.target_hours_per_month) || Number(batch.target_hours_per_month) || 120));
+  const isInitialPartialMonth = Boolean(period.isInitialPartialMonth || prevSalary.isInitialPartialMonth);
+  const isEligible = totalThisMonthHours >= targetHours;
+  const diff = round1(totalThisMonthHours - targetHours);
+
+  return {
+    batch,
+    settings,
+    period,
+    meta,
+    page1: {
+      rows: p1Rows,
+      totals: {
+        totalCurriculumHours,
+        totalPrevHours,
+        totalThisMonthHours,
+        totalToDateHours,
+        remainingHours
+      }
+    },
+    page2: {
+      rows: p2Rows,
+      totalHours: page2TotalHours
+    },
+    salary: {
+      targetHours,
+      achievedHours: totalThisMonthHours,
+      isEligible,
+      diff,
+      status: isEligible ? 'PASSED' : 'DEFICIT',
+      teachingDays: p2Rows.length,
+      isInitialPartialMonth,
+      explanation: isInitialPartialMonth
+        ? `Initial Startup Period: ${totalThisMonthHours} Hours taught across ${p2Rows.length} teaching days (Startup Target: ${targetHours}h ${isEligible ? 'Met ✓' : 'In Progress'}).`
+        : isEligible
+          ? `Target Met: ${totalThisMonthHours} Hours taught across ${p2Rows.length} teaching days (Exceeds ${targetHours}h requirement by +${diff}h). Eligible for full monthly salary approval.`
+          : `Deficit Alert: ${totalThisMonthHours} Hours taught across ${p2Rows.length} teaching days (${Math.abs(diff)}h short of the ${targetHours}h monthly salary requirement).`
+    },
+    hoursMatch,
+    warnings: Array.isArray(raw.warnings) ? raw.warnings : [],
+    isEdited: true
+  };
+}
+
+async function getEditableMonthlyReport(batchId, from, to) {
+  await ensureMonthlyReportDraftsTable();
+  const [rows] = await db.query(
+    'SELECT report_json, updated_at FROM monthly_report_drafts WHERE batch_id = ? AND period_from = ? AND period_to = ?',
+    [batchId, from, to]
+  );
+  if (rows.length === 0) return null;
+  let parsed = rows[0].report_json;
+  if (typeof parsed === 'string') {
+    parsed = JSON.parse(parsed);
+  }
+  return {
+    report: parsed,
+    updatedAt: rows[0].updated_at
+  };
+}
+
+async function saveEditableMonthlyReport(batchId, from, to, reportData) {
+  await ensureMonthlyReportDraftsTable();
+  let fallback = null;
+  if (!reportData.batch || !reportData.period) {
+    fallback = await buildMonthlyReport(batchId, from, to);
+  }
+  const normalized = recomputeMonthlyReport(reportData, fallback);
+  await db.query(`
+    INSERT INTO monthly_report_drafts (batch_id, period_from, period_to, report_json)
+    VALUES (?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE report_json = VALUES(report_json), updated_at = CURRENT_TIMESTAMP
+  `, [batchId, from, to, JSON.stringify(normalized)]);
+  return getEditableMonthlyReport(batchId, from, to);
+}
+
+async function deleteEditableMonthlyReport(batchId, from, to) {
+  await ensureMonthlyReportDraftsTable();
+  await db.query(
+    'DELETE FROM monthly_report_drafts WHERE batch_id = ? AND period_from = ? AND period_to = ?',
+    [batchId, from, to]
+  );
+}
+
 module.exports = {
   buildMonthlyReport,
-  syncDiariesForPeriod
+  syncDiariesForPeriod,
+  getEditableMonthlyReport,
+  saveEditableMonthlyReport,
+  deleteEditableMonthlyReport
 };

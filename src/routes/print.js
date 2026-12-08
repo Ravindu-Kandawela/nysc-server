@@ -3,7 +3,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { optionalAuth } = require('../middleware/auth');
-const { buildMonthlyReport } = require('../services/reportService');
+const { buildMonthlyReport, getEditableMonthlyReport } = require('../services/reportService');
 const { htmlToPdf } = require('../services/pdfService');
 const {
   renderMonthlyReport,
@@ -55,18 +55,26 @@ async function sendHtmlOrPdf(res, html, format, filename, asAttachment = false) 
 // -------------------------------------------------------------
 // 1. OFFICIAL MONTHLY REPORT — උපදේශක සටහන් (2 pages)
 //    Page 1: landscape module/hours summary, Page 2: portrait daily progress
-// GET /api/print/monthly-report?batchId=&from=&to=&format=html|pdf
+// GET /api/print/monthly-report?batchId=&from=&to=&format=html|pdf&source=system|edited
 // -------------------------------------------------------------
 router.get('/monthly-report', optionalAuth, async (req, res) => {
   try {
-    const { batchId, from, to, format = 'html' } = req.query;
+    const { batchId, from, to, format = 'html', source = 'system' } = req.query;
     if (!batchId || !from || !to) {
       return res.status(400).send('batchId, from, and to are required');
     }
 
-    const data = await buildMonthlyReport(batchId, from, to);
+    let data = null;
+    if (source === 'edited') {
+      const draft = await getEditableMonthlyReport(batchId, from, to);
+      if (draft && draft.report) data = draft.report;
+    }
+    if (!data) {
+      data = await buildMonthlyReport(batchId, from, to);
+    }
     const html = renderMonthlyReport({ ...data, pdfHref: pdfLink(req) });
-    return sendHtmlOrPdf(res, html, format, `nysc_monthly_report_${from}_${to}.pdf`);
+    const suffix = source === 'edited' ? '_edited' : '';
+    return sendHtmlOrPdf(res, html, format, `nysc_monthly_report_${from}_${to}${suffix}.pdf`);
   } catch (err) {
     console.error('Print monthly report error:', err);
     res.status(500).send('Failed to generate print document');

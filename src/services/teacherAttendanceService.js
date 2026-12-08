@@ -8,7 +8,7 @@
  */
 const db = require('../db');
 
-/** Max hours counted for one day on the official form */
+/** Default daily max hours (can be overridden per day via manual_hours) */
 const DAILY_HOURS_CAP = 6.5;
 const TZ = 'Asia/Colombo';
 
@@ -21,12 +21,21 @@ async function ensureTeacherAttendanceTable() {
       adate DATE NOT NULL UNIQUE,
       time_in TIME NULL,
       time_out TIME NULL,
+      manual_hours DECIMAL(4,1) NULL,
       note VARCHAR(255) NULL,
       source VARCHAR(20) NOT NULL DEFAULT 'manual',
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     )
   `);
+  try {
+    const [cols] = await db.query("SHOW COLUMNS FROM teacher_attendance LIKE 'manual_hours'");
+    if (cols.length === 0) {
+      await db.query('ALTER TABLE teacher_attendance ADD COLUMN manual_hours DECIMAL(4,1) NULL AFTER time_out');
+    }
+  } catch (e) {
+    console.warn('teacher_attendance manual_hours migration check:', e.message);
+  }
   ensured = true;
 }
 
@@ -55,8 +64,14 @@ function workedHours(timeIn, timeOut) {
   return Math.round(((b - a) / 60) * 10) / 10;
 }
 
-/** Hours to show on the report: actual if below 6.5, otherwise 6.5 */
-function countedHours(timeIn, timeOut) {
+/** Hours to show on the report: manual_hours if provided, otherwise actual capped at 6.5h default */
+function countedHours(timeIn, timeOut, manualHours = null) {
+  if (manualHours !== null && manualHours !== undefined && manualHours !== '') {
+    const num = Number(manualHours);
+    if (!Number.isNaN(num) && num >= 0) {
+      return Math.round(num * 10) / 10;
+    }
+  }
   const w = workedHours(timeIn, timeOut);
   if (w === null) return null;
   return Math.min(DAILY_HOURS_CAP, w);
@@ -66,15 +81,19 @@ function countedHours(timeIn, timeOut) {
 function decorate(row) {
   const time_in = hhmm(row.time_in);
   const time_out = hhmm(row.time_out);
+  const manual_hours = row.manual_hours !== null && row.manual_hours !== undefined && row.manual_hours !== ''
+    ? Math.round(Number(row.manual_hours) * 10) / 10
+    : null;
   return {
     id: row.id,
     date: row.adate,
     time_in,
     time_out,
+    manual_hours,
     note: row.note || '',
     source: row.source,
     worked_hours: workedHours(time_in, time_out),
-    counted_hours: countedHours(time_in, time_out),
+    counted_hours: countedHours(time_in, time_out, manual_hours),
     time_text: time_in && time_out ? `${time_in} - ${time_out}` : (time_in ? `${time_in} -` : (time_out ? `- ${time_out}` : ''))
   };
 }

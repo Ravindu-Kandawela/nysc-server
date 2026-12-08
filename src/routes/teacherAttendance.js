@@ -72,33 +72,40 @@ router.post('/clock', requireAuth, async (req, res) => {
   }
 });
 
-// PUT /api/teacher-attendance/:date  { time_in, time_out, note }
-// Manual add / edit for any date (e.g. filling in last month).
+// PUT /api/teacher-attendance/:date  { time_in, time_out, manual_hours, note }
+// Manual add / edit for any date (e.g. filling in last month or overriding hours).
 router.put('/:date', requireAuth, async (req, res) => {
   try {
     await svc.ensureTeacherAttendanceTable();
     const { date } = req.params;
     if (!DATE_RE.test(date)) return res.status(400).json({ error: 'Invalid date' });
-    let timeIn, timeOut;
+    let timeIn, timeOut, manualHours = null;
     try {
       timeIn = normTime(req.body.time_in) ?? null;
       timeOut = normTime(req.body.time_out) ?? null;
     } catch (e) {
       return res.status(400).json({ error: e.message });
     }
+    if (req.body.manual_hours !== undefined && req.body.manual_hours !== null && req.body.manual_hours !== '') {
+      const mh = Number(req.body.manual_hours);
+      if (Number.isNaN(mh) || mh < 0 || mh > 24) {
+        return res.status(400).json({ error: 'Manual hours must be between 0 and 24' });
+      }
+      manualHours = Math.round(mh * 10) / 10;
+    }
     if (timeIn && timeOut && svc.toMinutes(timeOut) <= svc.toMinutes(timeIn)) {
       return res.status(400).json({ error: 'Out time must be after In time' });
     }
-    if (!timeIn && !timeOut) {
+    if (!timeIn && !timeOut && manualHours === null) {
       await db.query('DELETE FROM teacher_attendance WHERE adate = ?', [date]);
       return res.json({ record: null });
     }
     const note = (req.body.note || '').toString().slice(0, 255) || null;
     await db.query(
-      `INSERT INTO teacher_attendance (adate, time_in, time_out, note, source) VALUES (?, ?, ?, ?, 'manual')
+      `INSERT INTO teacher_attendance (adate, time_in, time_out, manual_hours, note, source) VALUES (?, ?, ?, ?, ?, 'manual')
        ON DUPLICATE KEY UPDATE time_in = VALUES(time_in), time_out = VALUES(time_out),
-         note = VALUES(note), source = 'manual'`,
-      [date, timeIn, timeOut, note]
+         manual_hours = VALUES(manual_hours), note = VALUES(note), source = 'manual'`,
+      [date, timeIn, timeOut, manualHours, note]
     );
     const map = await svc.getRangeMap(date, date);
     res.json({ record: map[date] });

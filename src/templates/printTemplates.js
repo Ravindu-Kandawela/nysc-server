@@ -87,23 +87,27 @@ function toolbar(title, pdfHref) {
 // =====================================================================
 // MONTHLY REPORT (උපදේශක සටහන්) — 2 pages
 // =====================================================================
-function renderMonthlyReport({ batch, settings = {}, page1, page2, period, pdfHref = '#', minDiaryRows = 14 }) {
+function renderMonthlyReport({ batch, settings = {}, meta = {}, page1, page2, period, isEdited = false, pdfHref = '#', minDiaryRows = 14 }) {
   const f = parts(period.from);
   const t = parts(period.to);
-  const reportMonth = SI_MONTHS[t.m - 1] || '';
-  const year = t.y || f.y || '';
+  const reportMonth = meta.report_month || SI_MONTHS[t.m - 1] || '';
+  const year = meta.report_year || t.y || f.y || '';
 
-  const courseName = settings.course_title || batch.name;
-  const teacherName = settings.teacher_name || '';
-  const centreTitle = settings.form_centre_si || 'අකුරැස්ස පුහුණු මධ්‍යස්ථානය';
-  const centreShort = settings.centre_short_si || 'අකුරැස්ස';
-  const approverName = settings.center_in_charge_name || settings.approver_name || DEFAULT_APPROVER;
-  const approverTitle = settings.center_in_charge_title || DEFAULT_APPROVER_TITLE;
+  const courseName = meta.course_name ?? settings.course_title ?? batch.name;
+  const teacherName = meta.teacher_name ?? settings.teacher_name ?? '';
+  const centreTitle = meta.centre_title ?? settings.form_centre_si ?? 'අකුරැස්ස පුහුණු මධ්‍යස්ථානය';
+  const centreShort = meta.centre_short ?? settings.centre_short_si ?? 'අකුරැස්ස';
+  const approverName = meta.approver_name ?? settings.center_in_charge_name ?? settings.approver_name ?? DEFAULT_APPROVER;
+  const approverTitle = meta.approver_title ?? settings.center_in_charge_title ?? DEFAULT_APPROVER_TITLE;
+  const teacherDesignation = meta.teacher_designation ?? settings.teacher_designation;
+  const serviceNo = meta.service_no ?? settings.service_no;
+  const teacherPhone = meta.teacher_phone ?? settings.teacher_phone;
 
   // Declaration line: "2026 සැප්තැම්බර් මස 27 සිට ඔක්තෝබර් 26 දින දක්වා ..."
   const fromMonth = SI_MONTHS[f.m - 1] || '';
   const toPart = f.m === t.m ? `${t.dd}` : `${reportMonth} ${t.dd}`;
-  const declaration = `${esc(f.y)} ${fromMonth} මස ${esc(f.dd)} සිට ${toPart} දින දක්වා පසුගිය මස ප්‍රගතිය මෙයින් ඉදිරිපත් කරමි.`;
+  const defaultDeclaration = `${esc(f.y)} ${fromMonth} මස ${esc(f.dd)} සිට ${toPart} දින දක්වා පසුගිය මස ප්‍රගතිය මෙයින් ඉදිරිපත් කරමි.`;
+  const declaration = meta.declaration ? esc(meta.declaration) : defaultDeclaration;
 
   // ---- Page 1 module/hour lists (one data row, like the paper form) ----
   const moduleList = (key, totalVal, onlyNonZero) => {
@@ -202,7 +206,7 @@ function renderMonthlyReport({ batch, settings = {}, page1, page2, period, pdfHr
   </style>
 </head>
 <body>
-  ${toolbar(`උපදේශක සටහන් — ${esc(period.from)} to ${esc(period.to)}`, pdfHref)}
+  ${toolbar(`උපදේශක සටහන්${isEdited ? ' (Edited)' : ''} — ${esc(period.from)} to ${esc(period.to)}`, pdfHref)}
 
   <!-- ==================== PAGE 1 (Landscape) ==================== -->
   <section class="sheet p1">
@@ -285,10 +289,10 @@ function renderMonthlyReport({ batch, settings = {}, page1, page2, period, pdfHr
           <div class="row"><span>ඉදිරිපත් කළේ :-</span><span></span></div>
           <div class="gap"></div>
           <div class="row"><span>නම</span><span>:- ${fillOrDots(teacherName)}</span></div>
-          <div class="row"><span>තනතුර</span><span>:- ${fillOrDots(settings.teacher_designation)}</span></div>
+          <div class="row"><span>තනතුර</span><span>:- ${fillOrDots(teacherDesignation)}</span></div>
           <div class="gap"></div>
-          <div class="row"><span>සේවා අංකය</span><span>:- ${fillOrDots(settings.service_no)}</span></div>
-          <div class="row"><span>දු.ක.අංකය</span><span>:- ${fillOrDots(settings.teacher_phone)}</span></div>
+          <div class="row"><span>සේවා අංකය</span><span>:- ${fillOrDots(serviceNo)}</span></div>
+          <div class="row"><span>දු.ක.අංකය</span><span>:- ${fillOrDots(teacherPhone)}</span></div>
         </div>
         <div>
           <div class="row"><span>අනුමත කළේ :-</span><span></span></div>

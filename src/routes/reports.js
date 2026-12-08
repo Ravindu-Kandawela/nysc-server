@@ -3,7 +3,12 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { requireAuth } = require('../middleware/auth');
-const { buildMonthlyReport } = require('../services/reportService');
+const {
+  buildMonthlyReport,
+  getEditableMonthlyReport,
+  saveEditableMonthlyReport,
+  deleteEditableMonthlyReport
+} = require('../services/reportService');
 const { syncOffDaysForBatch } = require('../services/schedulerService');
 
 // GET /api/reports/hours?batchId=
@@ -140,23 +145,71 @@ router.get('/monthly', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'batchId, from, and to dates are required' });
     }
 
-    const report = await buildMonthlyReport(batchId, from, to);
-    res.json(report);
+    const [report, draft] = await Promise.all([
+      buildMonthlyReport(batchId, from, to),
+      getEditableMonthlyReport(batchId, from, to)
+    ]);
+    res.json({
+      ...report,
+      editedReport: draft ? draft.report : null,
+      editedUpdatedAt: draft ? draft.updatedAt : null
+    });
   } catch (err) {
     console.error('Monthly report preview error:', err);
     res.status(500).json({ error: err.message || 'Failed to generate monthly report preview' });
   }
 });
 
+// PUT /api/reports/monthly/editable
+router.put('/monthly/editable', requireAuth, async (req, res) => {
+  try {
+    const { batchId, from, to, reportData } = req.body;
+    if (!batchId || !from || !to || !reportData) {
+      return res.status(400).json({ error: 'batchId, from, to, and reportData are required' });
+    }
+    const saved = await saveEditableMonthlyReport(batchId, from, to, reportData);
+    res.json({
+      report: saved.report,
+      updatedAt: saved.updatedAt,
+      message: 'Editable monthly report saved'
+    });
+  } catch (err) {
+    console.error('Save editable monthly report error:', err);
+    res.status(500).json({ error: err.message || 'Failed to save editable monthly report' });
+  }
+});
+
+// DELETE /api/reports/monthly/editable?batchId=&from=&to=
+router.delete('/monthly/editable', requireAuth, async (req, res) => {
+  try {
+    const { batchId, from, to } = req.query;
+    if (!batchId || !from || !to) {
+      return res.status(400).json({ error: 'batchId, from, and to are required' });
+    }
+    await deleteEditableMonthlyReport(batchId, from, to);
+    res.json({ message: 'Editable monthly report reset to system-generated data' });
+  } catch (err) {
+    console.error('Delete editable monthly report error:', err);
+    res.status(500).json({ error: 'Failed to reset editable monthly report' });
+  }
+});
+
 // POST /api/reports/monthly/confirm
 router.post('/monthly/confirm', requireAuth, async (req, res) => {
   try {
-    const { batchId, from, to } = req.body;
+    const { batchId, from, to, source = 'system' } = req.body;
     if (!batchId || !from || !to) {
       return res.status(400).json({ error: 'batchId, from, and to dates are required' });
     }
 
-    const reportData = await buildMonthlyReport(batchId, from, to);
+    let reportData = null;
+    if (source === 'edited') {
+      const draft = await getEditableMonthlyReport(batchId, from, to);
+      if (draft && draft.report) reportData = draft.report;
+    }
+    if (!reportData) {
+      reportData = await buildMonthlyReport(batchId, from, to);
+    }
 
     // Find next version_no for this period
     const [existing] = await db.query(

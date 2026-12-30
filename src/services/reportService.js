@@ -155,8 +155,15 @@ async function syncDiariesForPeriod(batchId, from, to) {
 
 /**
  * Builds official NYSC Monthly Progress Report (Pages 1 & 2)
+ * @param {number|string} batchId
+ * @param {string} from - YYYY-MM-DD
+ * @param {string} to - YYYY-MM-DD
+ * @param {{ mode?: 'actual'|'planned' }} options
  */
-async function buildMonthlyReport(batchId, from, to) {
+async function buildMonthlyReport(batchId, from, to, options = {}) {
+  const mode = options.mode === 'planned' ? 'planned' : 'actual';
+  const isPlanned = mode === 'planned';
+
   // 1. Fetch batch & settings
   const [batches] = await db.query(`
     SELECT b.*, nv.code as ncs_code, nv.title as ncs_title
@@ -178,8 +185,13 @@ async function buildMonthlyReport(batchId, from, to) {
     }
   }
 
-  // Auto-sync diaries for this period so data is always 100% accurate and never empty
-  await syncDiariesForPeriod(batchId, from, to);
+  if (isPlanned) {
+    // Keep schedule synced with holidays/absences without creating future diary_entries
+    await syncOffDaysForBatch(batchId);
+  } else {
+    // Auto-sync diaries for this period so data is always 100% accurate and never empty
+    await syncDiariesForPeriod(batchId, from, to);
+  }
 
   // 2. Fetch all modules in batch order
   const [modules] = await db.query(`
@@ -202,6 +214,28 @@ async function buildMonthlyReport(batchId, from, to) {
   const prevMap = {};
   prevRows.forEach(r => { prevMap[r.module_id] = Number(r.hours) || 0; });
 
+  if (isPlanned) {
+    // Add planned sessions before `from` for dates that do not have actual diary entries yet
+    const [plannedPrevRows] = await db.query(`
+      SELECT ps.module_id, SUM(ps.hours) as hours
+      FROM plan_sessions ps
+      JOIN plan_versions pv ON ps.plan_version_id = pv.id AND pv.is_current = 1
+      LEFT JOIN holidays h ON h.hdate = ps.sdate AND h.is_off = 1
+      LEFT JOIN day_log dl2 ON dl2.batch_id = ps.batch_id AND dl2.ldate = ps.sdate
+      WHERE ps.batch_id = ? AND ps.sdate < ?
+        AND h.id IS NULL
+        AND (dl2.status IS NULL OR dl2.status NOT IN ('teacher_absent', 'institute_closed'))
+        AND NOT EXISTS (
+          SELECT 1 FROM diary_entries de
+          WHERE de.batch_id = ps.batch_id AND de.ddate = ps.sdate AND de.hours_delivered > 0
+        )
+      GROUP BY ps.module_id
+    `, [batchId, from]);
+    plannedPrevRows.forEach(r => {
+      prevMap[r.module_id] = Math.round(((prevMap[r.module_id] || 0) + (Number(r.hours) || 0)) * 10) / 10;
+    });
+  }
+
   // 4. Delivered hours in this month (`from` to `to`) (Column 6 - අදාළ මස කළ පැය)
   const [currRows] = await db.query(`
     SELECT dl.module_id, SUM(dl.hours) as hours
@@ -212,6 +246,27 @@ async function buildMonthlyReport(batchId, from, to) {
   `, [batchId, from, to]);
   const currMap = {};
   currRows.forEach(r => { currMap[r.module_id] = Number(r.hours) || 0; });
+
+  if (isPlanned) {
+    const [plannedCurrRows] = await db.query(`
+      SELECT ps.module_id, SUM(ps.hours) as hours
+      FROM plan_sessions ps
+      JOIN plan_versions pv ON ps.plan_version_id = pv.id AND pv.is_current = 1
+      LEFT JOIN holidays h ON h.hdate = ps.sdate AND h.is_off = 1
+      LEFT JOIN day_log dl2 ON dl2.batch_id = ps.batch_id AND dl2.ldate = ps.sdate
+      WHERE ps.batch_id = ? AND ps.sdate >= ? AND ps.sdate <= ?
+        AND h.id IS NULL
+        AND (dl2.status IS NULL OR dl2.status NOT IN ('teacher_absent', 'institute_closed'))
+        AND NOT EXISTS (
+          SELECT 1 FROM diary_entries de
+          WHERE de.batch_id = ps.batch_id AND de.ddate = ps.sdate AND de.hours_delivered > 0
+        )
+      GROUP BY ps.module_id
+    `, [batchId, from, to]);
+    plannedCurrRows.forEach(r => {
+      currMap[r.module_id] = Math.round(((currMap[r.module_id] || 0) + (Number(r.hours) || 0)) * 10) / 10;
+    });
+  }
 
   // Page 1: Module Summary
   let totalCurriculumHours = 0;
@@ -243,11 +298,11 @@ async function buildMonthlyReport(batchId, from, to) {
   });
 
   const page1Totals = {
-    totalCurriculumHours,
-    totalPrevHours,
-    totalThisMonthHours,
-    totalToDateHours,
-    remainingHours: Math.max(0, totalCurriculumHours - totalToDateHours)
+    totalCurriculumHours: round1(totalCurriculumHours),
+    totalPrevHours: round1(totalPrevHours),
+    totalThisMonthHours: round1(totalThisMonthHours),
+    totalToDateHours: round1(totalToDateHours),
+    remainingHours: Math.max(0, round1(totalCurriculumHours - totalToDateHours))
   };
 
   // Page 2: Daily Diary Table (exclude any 0-hour or holiday/absent rows)
@@ -284,14 +339,89 @@ async function buildMonthlyReport(batchId, from, to) {
       hours: attHours !== null ? attHours : diaryHours,
       diary_hours: diaryHours,
       has_attendance: attHours !== null,
-      status: e.status
+      status: e.status,
+      is_planned: false
     };
   });
 
+  if (isPlanned) {
+    const actualDates = new Set(page2Rows.map(r => r.date));
+
+    const [patternRows] = await db.query(
+      'SELECT weekday, start_time, end_time FROM batch_week_pattern WHERE batch_id = ?',
+      [batchId]
+    );
+    const timeByWeekday = {};
+    patternRows.forEach(p => {
+      if (p.start_time && p.end_time) {
+        timeByWeekday[p.weekday] = `${p.start_time.slice(0, 5)} - ${p.end_time.slice(0, 5)}`;
+      }
+    });
+
+    const [plannedSessions] = await db.query(`
+      SELECT ps.sdate, ps.module_id, ps.task_id, ps.hours, ps.topic_text,
+             m.code as module_code, m.title as module_title,
+             t.code as task_code, t.title as task_title
+      FROM plan_sessions ps
+      JOIN plan_versions pv ON ps.plan_version_id = pv.id AND pv.is_current = 1
+      JOIN modules m ON ps.module_id = m.id
+      LEFT JOIN tasks t ON ps.task_id = t.id
+      LEFT JOIN holidays h ON h.hdate = ps.sdate AND h.is_off = 1
+      LEFT JOIN day_log dl2 ON dl2.batch_id = ps.batch_id AND dl2.ldate = ps.sdate
+      WHERE ps.batch_id = ? AND ps.sdate >= ? AND ps.sdate <= ?
+        AND ps.hours > 0
+        AND h.id IS NULL
+        AND (dl2.status IS NULL OR dl2.status NOT IN ('teacher_absent', 'institute_closed'))
+      ORDER BY ps.sdate ASC, ps.seq ASC
+    `, [batchId, from, to]);
+
+    const byDate = {};
+    plannedSessions.forEach(s => {
+      if (actualDates.has(s.sdate)) return;
+      (byDate[s.sdate] = byDate[s.sdate] || []).push(s);
+    });
+
+    for (const date of Object.keys(byDate).sort()) {
+      const list = byDate[date];
+      const hours = round1(list.reduce((acc, s) => acc + (Number(s.hours) || 0), 0));
+      if (hours <= 0) continue;
+
+      const dObj = new Date(date + 'T00:00:00Z');
+      const dow = dObj.getUTCDay();
+      const weekdayNum = dow === 0 ? 7 : dow;
+      const att = teacherAtt[date];
+      const timeText = (att && att.time_text) ? att.time_text : (timeByWeekday[weekdayNum] || '');
+
+      const summary = list.map(s => {
+        if (s.task_code) return `${s.module_code} - ${s.task_code}: ${s.task_title || s.module_title}`;
+        if (s.topic_text) return `${s.module_code}: ${s.topic_text}`;
+        return `${s.module_code}: ${s.module_title}`;
+      }).join('; ');
+
+      page2Rows.push({
+        date,
+        course_name: settings.course_title || batch.name,
+        summary,
+        activities: 'න්‍යායාත්මක හා ප්‍රායෝගික ක්‍රියාකාරකම්',
+        time_text: timeText,
+        time_in: att ? att.time_in : '',
+        time_out: att ? att.time_out : '',
+        hours,
+        diary_hours: hours,
+        has_attendance: false,
+        status: 'planned',
+        is_planned: true
+      });
+    }
+
+    page2Rows.sort((a, b) => a.date.localeCompare(b.date));
+  }
+
   const page2TotalHours = Math.round(page2Rows.reduce((acc, r) => acc + r.hours, 0) * 10) / 10;
 
+  const monthHours = page1Totals.totalThisMonthHours;
   // Check matching hours
-  const hoursMatch = Math.abs(totalThisMonthHours - page2TotalHours) < 0.1;
+  const hoursMatch = Math.abs(monthHours - page2TotalHours) < 0.1;
 
   // ── Salary 120 Hours Qualification Calculation ──
   const standardMonthlyTarget = Number(settings.target_hours_per_month) || Number(batch.target_hours_per_month) || 120;
@@ -304,8 +434,8 @@ async function buildMonthlyReport(batchId, from, to) {
 
   // Target hours: 26h for initial partial month (4 teaching days @ 6.5h), standard 120h for full months
   const targetMonthlyHours = isInitialPartialMonth ? 26 : standardMonthlyTarget;
-  const isSalaryEligible = totalThisMonthHours >= targetMonthlyHours;
-  const salaryDiff = Math.round((totalThisMonthHours - targetMonthlyHours) * 10) / 10;
+  const isSalaryEligible = monthHours >= targetMonthlyHours;
+  const salaryDiff = Math.round((monthHours - targetMonthlyHours) * 10) / 10;
   const salaryStatus = isSalaryEligible ? 'PASSED' : 'DEFICIT';
 
   // Check warnings
@@ -313,7 +443,7 @@ async function buildMonthlyReport(batchId, from, to) {
   if (!hoursMatch) {
     warnings.push({
       code: 'HOUR_MISMATCH',
-      message: `Page 1 sum (${totalThisMonthHours}h) does not match Page 2 diary sum (${page2TotalHours}h)`
+      message: `Page 1 sum (${monthHours}h) does not match Page 2 diary sum (${page2TotalHours}h)`
     });
   }
 
@@ -321,8 +451,8 @@ async function buildMonthlyReport(batchId, from, to) {
     warnings.push({
       code: 'SALARY_DEFICIT',
       message: isInitialPartialMonth
-        ? `Initial startup month hours (${totalThisMonthHours}h) is below target (${targetMonthlyHours}h).`
-        : `Total hours for this month (${totalThisMonthHours}h) is below the required 120h target (Deficit: ${Math.abs(salaryDiff)}h). You must teach at least 120 hours to qualify for full monthly salary claims.`
+        ? `Initial startup month hours (${monthHours}h) is below target (${targetMonthlyHours}h).`
+        : `${isPlanned ? 'Planned' : 'Total'} hours for this month (${monthHours}h) is below the required ${targetMonthlyHours}h target (Deficit: ${Math.abs(salaryDiff)}h).`
     });
   }
 
@@ -334,7 +464,10 @@ async function buildMonthlyReport(batchId, from, to) {
     });
   }
 
+  const verb = isPlanned ? 'planned' : 'taught';
   return {
+    mode,
+    isPlanned,
     batch,
     settings,
     period: { from, to, isInitialPartialMonth },
@@ -348,17 +481,17 @@ async function buildMonthlyReport(batchId, from, to) {
     },
     salary: {
       targetHours: targetMonthlyHours,
-      achievedHours: totalThisMonthHours,
+      achievedHours: monthHours,
       isEligible: isSalaryEligible,
       diff: salaryDiff,
       status: salaryStatus,
       teachingDays: page2Rows.length,
       isInitialPartialMonth,
       explanation: isInitialPartialMonth
-        ? `Initial Startup Period (July 27–31): ${totalThisMonthHours} Hours taught across ${page2Rows.length} teaching days (Startup Target: ${targetMonthlyHours}h Met ✓). Course commenced on July 27.`
+        ? `Initial Startup Period: ${monthHours} Hours ${verb} across ${page2Rows.length} teaching days (Startup Target: ${targetMonthlyHours}h ${isSalaryEligible ? 'Met ✓' : 'In Progress'}).`
         : isSalaryEligible
-          ? `Target Met: ${totalThisMonthHours} Hours taught across ${page2Rows.length} teaching days (Exceeds 120h requirement by +${salaryDiff}h). Eligible for full monthly salary approval.`
-          : `Deficit Alert: ${totalThisMonthHours} Hours taught across ${page2Rows.length} teaching days (${Math.abs(salaryDiff)}h short of the 120h monthly salary requirement).`
+          ? `${isPlanned ? 'Planned Target Met' : 'Target Met'}: ${monthHours} Hours ${verb} across ${page2Rows.length} teaching days (Exceeds ${targetMonthlyHours}h requirement by +${salaryDiff}h).`
+          : `${isPlanned ? 'Planned Projection' : 'Deficit Alert'}: ${monthHours} Hours ${verb} across ${page2Rows.length} teaching days (${Math.abs(salaryDiff)}h short of the ${targetMonthlyHours}h monthly salary requirement).`
     },
     hoursMatch,
     warnings

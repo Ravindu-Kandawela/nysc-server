@@ -11,8 +11,9 @@ logs/
 *.log
 npm-debug.log*
 
-# Uploads
+# Uploads & Backups
 uploads/
+backups/
 
 # Binaries
 bin/

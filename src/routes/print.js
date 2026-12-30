@@ -55,7 +55,7 @@ async function sendHtmlOrPdf(res, html, format, filename, asAttachment = false) 
 // -------------------------------------------------------------
 // 1. OFFICIAL MONTHLY REPORT — උපදේශක සටහන් (2 pages)
 //    Page 1: landscape module/hours summary, Page 2: portrait daily progress
-// GET /api/print/monthly-report?batchId=&from=&to=&format=html|pdf&source=system|edited
+// GET /api/print/monthly-report?batchId=&from=&to=&format=html|pdf&source=system|edited|planned
 // -------------------------------------------------------------
 router.get('/monthly-report', optionalAuth, async (req, res) => {
   try {
@@ -64,16 +64,17 @@ router.get('/monthly-report', optionalAuth, async (req, res) => {
       return res.status(400).send('batchId, from, and to are required');
     }
 
+    const isPlanned = source === 'planned' || req.query.mode === 'planned';
     let data = null;
     if (source === 'edited') {
       const draft = await getEditableMonthlyReport(batchId, from, to);
       if (draft && draft.report) data = draft.report;
     }
     if (!data) {
-      data = await buildMonthlyReport(batchId, from, to);
+      data = await buildMonthlyReport(batchId, from, to, { mode: isPlanned ? 'planned' : 'actual' });
     }
     const html = renderMonthlyReport({ ...data, pdfHref: pdfLink(req) });
-    const suffix = source === 'edited' ? '_edited' : '';
+    const suffix = source === 'edited' ? '_edited' : (isPlanned ? '_planned' : '');
     return sendHtmlOrPdf(res, html, format, `nysc_monthly_report_${from}_${to}${suffix}.pdf`);
   } catch (err) {
     console.error('Print monthly report error:', err);

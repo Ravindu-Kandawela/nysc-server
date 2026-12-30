@@ -459,7 +459,7 @@ module.exports = {
   },
 
   M09: {
-    unit_title: 'Develop basic software solution (Analysis & Design)',
+    unit_title: 'Systems Analysis and Designing (U09)',
     goal: 'To enable learners to identify customer needs, formalise them into an SRS, and translate them into visual designs and test plans.',
     resources: ['Case study scenarios (e.g. Library Management System)', 'Diagramming tools (draw.io / Visio)'],
     assessment: ['Portfolio review: SRS, DFDs and Test Plans against performance criteria', 'Q&A: importance of the feasibility study'],
@@ -487,7 +487,7 @@ module.exports = {
   },
 
   M12: {
-    unit_title: 'Develop basic software solution (Implementation)',
+    unit_title: 'Developing Desktop applications (U09)',
     goal: 'To execute the design and ensure the final product meets the initial specifications.',
     resources: ['Computers with an IDE and programming language', 'Database server', 'Design package from M09'],
     assessment: ['Practical project: complete a mini-information system from start to finish', 'Peer User Acceptance Testing'],

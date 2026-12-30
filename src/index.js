@@ -21,6 +21,8 @@ const reportsRouter = require('./routes/reports');
 const printRouter = require('./routes/print');
 const autoSmsRouter = require('./routes/autoSms');
 const teacherAttendanceRouter = require('./routes/teacherAttendance');
+const backupsRouter = require('./routes/backups');
+const { startAutoBackupScheduler } = require('./services/backupService');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -81,8 +83,12 @@ app.use('/api/print', printRouter);
 // iPhone Automated SMS Endpoint
 app.use('/api/auto-sms', autoSmsRouter);
 
+// Database Backups
+app.use('/api/backups', backupsRouter);
+
 // Start server
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
   console.log(`Health check: http://localhost:${PORT}/api/health`);
+  startAutoBackupScheduler();
 });

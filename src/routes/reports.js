@@ -101,8 +101,22 @@ router.get('/periods', requireAuth, async (req, res) => {
         WHERE batch_id = ? AND ldate >= ? AND ldate <= ? AND status IN ('taught', 'partial', 'substitute', 'assessment_day')
       `, [batchId, from, to]);
 
+      const [planRow] = await db.query(`
+        SELECT COALESCE(SUM(ps.hours), 0) as planned_hours,
+               COUNT(DISTINCT CASE WHEN ps.hours > 0 THEN ps.sdate END) as planned_days
+        FROM plan_sessions ps
+        JOIN plan_versions pv ON ps.plan_version_id = pv.id AND pv.is_current = 1
+        LEFT JOIN holidays h ON h.hdate = ps.sdate AND h.is_off = 1
+        LEFT JOIN day_log dl2 ON dl2.batch_id = ps.batch_id AND dl2.ldate = ps.sdate
+        WHERE ps.batch_id = ? AND ps.sdate >= ? AND ps.sdate <= ?
+          AND h.id IS NULL
+          AND (dl2.status IS NULL OR dl2.status NOT IN ('teacher_absent', 'institute_closed'))
+      `, [batchId, from, to]);
+
       const taught = Number(sumRow[0].taught_hours) || 0;
       const days = Number(sumRow[0].taught_days) || 0;
+      const planned = Math.round((Number(planRow[0].planned_hours) || 0) * 10) / 10;
+      const plannedDays = Number(planRow[0].planned_days) || 0;
 
       // For a partial initial month (e.g. July 27-31, only 4 teaching days = 26h), target is 26h
       const periodTarget = isFirst && (lastDayOfMonth - startDay + 1) < 15 ? 26 : targetHours;
@@ -118,6 +132,8 @@ router.get('/periods', requireAuth, async (req, res) => {
         targetHours: periodTarget,
         taughtHours: taught,
         taughtDays: days,
+        plannedHours: planned,
+        plannedDays,
         isEligible: taught >= periodTarget,
         diff: Math.round((taught - periodTarget) * 10) / 10
       });
@@ -137,16 +153,17 @@ router.get('/periods', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/reports/monthly?batchId=&from=&to=
+// GET /api/reports/monthly?batchId=&from=&to=&mode=actual|planned
 router.get('/monthly', requireAuth, async (req, res) => {
   try {
     const { batchId, from, to } = req.query;
+    const mode = req.query.mode === 'planned' ? 'planned' : 'actual';
     if (!batchId || !from || !to) {
       return res.status(400).json({ error: 'batchId, from, and to dates are required' });
     }
 
     const [report, draft] = await Promise.all([
-      buildMonthlyReport(batchId, from, to),
+      buildMonthlyReport(batchId, from, to, { mode }),
       getEditableMonthlyReport(batchId, from, to)
     ]);
     res.json({

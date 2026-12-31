@@ -4,15 +4,9 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, getRoleForEmail } = require('../middleware/auth');
 
-const ADMIN_EMAILS = new Set(['ravindukandawela@gmail.com']);
 const INSPECTION_ACCOUNTS = new Set(['teacher@nysc.lk', 'instructor@nysc.lk']);
-
-function getRoleForEmail(email) {
-  const norm = String(email || '').trim().toLowerCase();
-  return ADMIN_EMAILS.has(norm) ? 'admin' : 'standard';
-}
 
 // POST /api/auth/login
 router.post('/login', async (req, res) => {

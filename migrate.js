@@ -34,7 +34,7 @@ async function runMigrations() {
       migrationsDir = path.join(__dirname, '../app/db/migrations');
     }
     if (fs.existsSync(migrationsDir)) {
-      const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
+      const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql') && !f.endsWith('.rollback.sql')).sort();
       for (const file of files) {
         const [rows] = await connection.query('SELECT name FROM _migrations WHERE name = ?', [file]);
         if (rows.length === 0) {

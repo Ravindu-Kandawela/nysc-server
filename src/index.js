@@ -22,12 +22,19 @@ const printRouter = require('./routes/print');
 const autoSmsRouter = require('./routes/autoSms');
 const teacherAttendanceRouter = require('./routes/teacherAttendance');
 const backupsRouter = require('./routes/backups');
+const fingerprintRouter = require('./routes/fingerprint');
 const { startAutoBackupScheduler } = require('./services/backupService');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+app.set('trust proxy', 1);
 app.use(cors());
+
+// Mount fingerprint router BEFORE global 10mb body parser so /attendance/sync
+// enforces its own configurable FINGERPRINT_MAX_BODY limit (default 1mb).
+app.use('/api/fingerprint', fingerprintRouter);
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -86,9 +93,13 @@ app.use('/api/auto-sms', autoSmsRouter);
 // Database Backups
 app.use('/api/backups', backupsRouter);
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
-  console.log(`Health check: http://localhost:${PORT}/api/health`);
-  startAutoBackupScheduler();
-});
+// Start server when run directly
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Server listening on port ${PORT}`);
+    console.log(`Health check: http://localhost:${PORT}/api/health`);
+    startAutoBackupScheduler();
+  });
+}
+
+module.exports = app;

@@ -4,6 +4,7 @@ const router = express.Router({ mergeParams: true });
 const db = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { syncOffDaysForBatch } = require('../services/schedulerService');
+const { writeAttendanceAudit } = require('../services/fingerprintAttendanceService');
 
 // GET /api/batches/:id/attendance?date=YYYY-MM-DD
 router.get('/', requireAuth, async (req, res) => {
@@ -19,7 +20,7 @@ router.get('/', requireAuth, async (req, res) => {
 
     // Fetch attendance for this date
     const [attRows] = await db.query(
-      'SELECT student_id, status, note FROM attendance WHERE batch_id = ? AND adate = ?',
+      'SELECT student_id, status, note, source, check_in_at, check_out_at, manual_override FROM attendance WHERE batch_id = ? AND adate = ?',
       [batchId, date]
     );
     const attMap = {};
@@ -38,6 +39,10 @@ router.get('/', requireAuth, async (req, res) => {
         sort_order: s.sort_order,
         status: recorded ? recorded.status : 'P', // default Present for quick marking
         note: recorded ? recorded.note : '',
+        source: recorded ? (recorded.source || 'manual') : 'manual',
+        check_in_at: recorded ? recorded.check_in_at : null,
+        check_out_at: recorded ? recorded.check_out_at : null,
+        manual_override: recorded ? Boolean(recorded.manual_override) : false,
         is_recorded: !!recorded
       };
     });
@@ -66,15 +71,66 @@ router.put('/:date', requireAuth, async (req, res) => {
     await connection.beginTransaction();
     const { id: batchId, date } = req.params;
     const { records = [], day_status = 'taught', hours_delivered } = req.body;
+    const userId = req.user ? req.user.id : null;
+
+    // Load existing attendance rows so we preserve automatic fingerprint rows unless status/note actually changed
+    const [existingRows] = await connection.query(
+      'SELECT id, student_id, status, note, source, check_in_at, check_out_at, manual_override FROM attendance WHERE batch_id = ? AND adate = ?',
+      [batchId, date]
+    );
+    const existingMap = {};
+    existingRows.forEach(r => { existingMap[r.student_id] = r; });
 
     let presentCount = 0;
     for (const r of records) {
       if (r.status === 'P' || r.status === 'L') presentCount++;
-      await connection.query(`
-        INSERT INTO attendance (batch_id, student_id, adate, status, note)
-        VALUES (?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE status = VALUES(status), note = VALUES(note)
-      `, [batchId, r.student_id, date, r.status, r.note || null]);
+      const prev = existingMap[r.student_id];
+      const nextNote = r.note || null;
+
+      if (!prev) {
+        const [ins] = await connection.query(`
+          INSERT INTO attendance (batch_id, student_id, adate, status, note, source, manual_override, updated_by_user_id)
+          VALUES (?, ?, ?, ?, ?, 'manual', 1, ?)
+        `, [batchId, r.student_id, date, r.status, nextNote, userId]);
+
+        await writeAttendanceAudit(connection, {
+          attendance_id: ins.insertId,
+          student_id: r.student_id,
+          batch_id: Number(batchId),
+          adate: date,
+          old_status: null,
+          new_status: r.status,
+          old_source: null,
+          new_source: 'manual',
+          change_type: 'manual_create',
+          changed_by_user_id: userId,
+          reason: nextNote || 'Manual attendance entry'
+        });
+      } else if (prev.status !== r.status || (prev.note || null) !== nextNote) {
+        await connection.query(`
+          UPDATE attendance
+          SET status = ?, note = ?, source = 'manual', manual_override = 1, updated_by_user_id = ?
+          WHERE id = ?
+        `, [r.status, nextNote, userId, prev.id]);
+
+        await writeAttendanceAudit(connection, {
+          attendance_id: prev.id,
+          student_id: r.student_id,
+          batch_id: Number(batchId),
+          adate: date,
+          old_status: prev.status,
+          new_status: r.status,
+          old_source: prev.source || 'manual',
+          new_source: 'manual',
+          old_check_in_at: prev.check_in_at,
+          new_check_in_at: prev.check_in_at,
+          old_check_out_at: prev.check_out_at,
+          new_check_out_at: prev.check_out_at,
+          change_type: 'manual_update',
+          changed_by_user_id: userId,
+          reason: nextNote || (prev.source === 'fingerprint' ? 'Manual correction of fingerprint attendance' : 'Manual attendance update')
+        });
+      }
     }
 
     // Determine hours delivered
